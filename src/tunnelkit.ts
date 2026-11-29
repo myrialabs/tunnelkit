@@ -18,15 +18,27 @@
  * so you can restore them later through `tk.store`. Set `dataDir` to change where
  * that lives. Quick tunnels are ephemeral and never saved.
  *
- * Emits:
- * - 'status-changed' (tunnels: ActiveTunnel[])      when a tunnel starts/stops, or its connection count changes
- * - 'ingress-update' ({ id, ingress })              when a remote tunnel's ingress syncs
- * - 'connection'     ({ id, info, status })         as edge connections come up / go down
+ * Every tunnel is health-checked (see `health.ts`): cloudflared's metrics
+ * server says whether it is connected to Cloudflare, and a request to its
+ * public URL says whether that URL actually reaches it. cloudflared's log alone
+ * cannot tell — it keeps "retrying" through an outage without reporting the
+ * connection it lost.
  *
- * Each `ActiveTunnel` from `list()` carries its live `connections`, so listening
- * to `status-changed` alone is enough to keep a "is it public / how healthy" view
- * up to date; the finer-grained `connection` event is there if you need per-edge
- * detail (ip / location) as it happens.
+ * With `persistent: true`, tunnels run detached and are recorded under
+ * `<dataDir>/run/`, so they survive this process: `detachAll()` lets go of them
+ * on a planned restart and `adoptAll()` in the next process picks them back up,
+ * URL and all. `stop()`/`stopAll()` still end them.
+ *
+ * Emits:
+ * - 'status-changed' (tunnels: ActiveTunnel[])          when a tunnel starts/stops, its connections or its health state change
+ * - 'ingress-update' ({ id, ingress })                  when a remote tunnel's ingress syncs
+ * - 'connection'     ({ id, info, status })             as edge connections come up / go down
+ * - 'health'         ({ id, health, previous })         after every health check
+ * - 'recovered'      ({ id, previousUrl, publicUrl })   when an unreachable quick tunnel was replaced (new URL)
+ *
+ * Each `ActiveTunnel` from `list()` carries its `health` and live
+ * `connections`, so listening to `status-changed` alone is enough to keep a
+ * "is it public / is it reachable" view up to date.
  */
 
 import { EventEmitter } from 'events';
@@ -37,6 +49,9 @@ import { CloudflaredMissingError, type ConnectionInfo } from './cloudflared-tunn
 import { resolveCloudflaredBinary, defaultInstallDir } from './binary.js';
 import { resolveLogger, type Logger } from './logger.js';
 import { BinaryManager } from './binary-manager.js';
+import { isPidAlive } from './cloudflared-tunnel.js';
+import { readEdgeConnections, resolveHealthOptions, type HealthOptions, type TunnelHealth } from './health.js';
+import { RunState } from './run-state.js';
 import { TunnelStore } from './store.js';
 import type { ActiveTunnel, IngressInfo, ProgressCallback } from './types.js';
 import type { ManagerContext } from './modes/context.js';
@@ -85,6 +100,14 @@ export interface TunnelKitOptions {
 	 * - **a `TunnelStore`** (advanced): use your own instance instead.
 	 */
 	store?: boolean | TunnelStore;
+	/**
+	 * Run tunnels detached and record them under `<dataDir>/run/`, so they keep
+	 * running when this process exits and a later `TunnelKit` with the same
+	 * `dataDir` can `adoptAll()` them. Default: `false` (tunnels end with the process).
+	 */
+	persistent?: boolean;
+	/** Health checks for running tunnels; `false` turns them off. See {@link HealthOptions}. */
+	health?: false | HealthOptions;
 }
 
 /** Strongly-typed event map for {@link TunnelKit}. */
@@ -92,6 +115,8 @@ export interface TunnelKitEvents {
 	'status-changed': [tunnels: ActiveTunnel[]];
 	'ingress-update': [data: { id: string; ingress: IngressInfo[] }];
 	'connection': [data: { id: string; info: ConnectionInfo; status: 'up' | 'down' }];
+	'health': [data: { id: string; health: TunnelHealth; previous: TunnelHealth }];
+	'recovered': [data: { id: string; previousUrl: string; publicUrl: string }];
 }
 
 // Declaration merging: type the inherited EventEmitter methods.
@@ -112,6 +137,7 @@ export class TunnelKit extends EventEmitter {
 	private readonly connectTimeoutMs: number;
 	private readonly isTunnelKnown: (tunnelId: string) => boolean;
 	private readonly _store: TunnelStore;
+	private readonly runState: RunState;
 
 	private readonly certPath: string;
 	private readonly defaultCloudflaredCert = join(homedir(), '.cloudflared', 'cert.pem');
@@ -140,6 +166,8 @@ export class TunnelKit extends EventEmitter {
 		this.isTunnelKnown = options.isTunnelKnown
 			?? ((tunnelId) => this._store.getLocals().some((l) => l.tunnelId === tunnelId));
 		this.certPath = join(this.dataDir, 'cert.pem');
+		const persistent = options.persistent === true;
+		this.runState = new RunState(this.dataDir, persistent);
 
 		const ctx: ManagerContext = {
 			dataDir: this.dataDir,
@@ -161,7 +189,15 @@ export class TunnelKit extends EventEmitter {
 				// only watch `status-changed` still see connection changes.
 				this.emitStatus();
 			},
-			ensureDataDir: () => this.ensureDataDir()
+			ensureDataDir: () => this.ensureDataDir(),
+			persistent,
+			health: resolveHealthOptions(options.health),
+			runState: this.runState,
+			emitHealth: (id, health, previous) => {
+				this.emit('health', { id, health, previous });
+				if (health.state !== previous.state) this.emitStatus();
+			},
+			emitRecovered: (id, previousUrl, publicUrl) => void this.emit('recovered', { id, previousUrl, publicUrl })
 		};
 
 		this.quick = new QuickMode(ctx);
@@ -218,6 +254,49 @@ export class TunnelKit extends EventEmitter {
 		this.log.log('Stopping all tunnels...');
 		await Promise.all([this.quick.stopAll(), this.remote.stopAll(), this.local.stopAll()]);
 		this.log.log('All tunnels stopped');
+	}
+
+	/**
+	 * Let go of every tunnel without stopping it, so the next process can
+	 * `adoptAll()` them — for a planned restart. Only persistent tunnels outlive
+	 * this process; a non-persistent one ends with it regardless.
+	 */
+	detachAll(): void {
+		this.quick.detachAll();
+		this.remote.detachAll();
+		this.local.detachAll();
+		this.emitStatus();
+	}
+
+	/**
+	 * Take over the tunnels a previous process left running in this `dataDir`
+	 * (persistent mode). A record whose cloudflared is gone is dropped; so is
+	 * one whose pid is alive but whose metrics server does not answer — that pid
+	 * may belong to another program now, so it is never signalled. Returns the
+	 * tunnels taken over.
+	 */
+	async adoptAll(): Promise<ActiveTunnel[]> {
+		const adopted: string[] = [];
+		for (const record of this.runState.list()) {
+			if (!isPidAlive(record.pid)) {
+				this.runState.discard(record);
+				continue;
+			}
+			if ((await readEdgeConnections(record.metricsAddress, 3000)) === null) {
+				this.log.warn(`Not adopting ${record.id}: pid ${record.pid} does not answer as its cloudflared`);
+				this.runState.remove(record.id);
+				continue;
+			}
+			const mode = record.type === 'quick' ? this.quick : record.type === 'remote' ? this.remote : this.local;
+			try {
+				if (await mode.adopt(record)) adopted.push(record.id);
+			} catch (error) {
+				this.log.warn(`Could not adopt ${record.id}:`, error);
+			}
+		}
+		this.runState.pruneLogs([this.quick, this.remote, this.local].flatMap((mode) => mode.logFiles()));
+		if (adopted.length > 0) this.emitStatus();
+		return this.list().filter((t) => adopted.includes(t.id));
 	}
 
 	/**

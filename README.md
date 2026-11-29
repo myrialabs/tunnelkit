@@ -170,9 +170,42 @@ See the [CLI reference](./docs/operations/cli.md) for all keybindings.
 tk.on('status-changed', (tunnels) => { });
 tk.on('ingress-update', ({ id, ingress }) => { });
 tk.on('connection', ({ id, info, status }) => { });
+tk.on('health', ({ id, health, previous }) => { });
+tk.on('recovered', ({ id, previousUrl, publicUrl }) => { });
 ```
 
 The interactive panel shows live status per tunnel; `--verbose` prints diagnostics.
+
+## Health
+
+A running cloudflared does not mean a working tunnel: through a network outage it only logs
+"retrying", and a quick tunnel's hostname can disappear while cloudflared stays connected. So every
+tunnel is checked — its connections to Cloudflare (cloudflared's metrics server) and its own public
+URL — and reported as `starting`, `online`, `reconnecting`, `origin-down` or `unreachable`.
+
+```ts
+const tk = new TunnelKit({
+  health: {
+    probe: { path: '/health', verify: async (res) => (await res.text()) === mySecret },
+    quickRecoverAfterMs: 3 * 60_000   // give an unreachable quick tunnel a new URL
+  }
+});
+tk.list()[0].health;  // { state: 'online', since, checkedAt, edgeConnections: 4 }
+```
+
+Details in the [API reference](./docs/reference/api.md#health).
+
+## Restarts without dropping tunnels
+
+With `persistent: true`, tunnels run detached and survive your process. Let go of them before a
+planned restart and pick them up again after — a quick tunnel keeps its URL:
+
+```ts
+const tk = new TunnelKit({ persistent: true });
+await tk.adoptAll();   // on start: take over what the last run left running
+tk.detachAll();        // before a planned restart: leave them running
+await tk.stopAll();    // on a real shutdown: stop them
+```
 
 ## Persistence
 
@@ -236,6 +269,8 @@ tunnelkit install [version]
 | Store / persistence | `{ store: false }` | `--no-save` |
 | Logger | `{ logger: console }` | `--verbose` |
 | Quick timeout | `{ quickTimeoutMs: 15000 }` | — |
+| Health checks | `{ health: { … } }` / `{ health: false }` | — |
+| Survive restarts | `{ persistent: true }` | — |
 | Connection timeout | `{ connectTimeoutMs: 30000 }` | — |
 | Skip confirm | — | `--yes / -y` |
 

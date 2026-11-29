@@ -19,15 +19,27 @@ const POSIX = platform() !== 'win32';
 const dir = mkdtempSync(join(tmpdir(), 'tunnelkit-stop-'));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-/** A fake cloudflared that drains for `drainMs` on SIGINT (or ignores it). */
+/**
+ * A fake cloudflared that drains for `drainMs` on SIGINT (or ignores it). Like
+ * the real one it logs text to stderr and, given `--logfile`, JSON lines there.
+ */
 function fakeCloudflared(name: string, drainMs: number | 'ignore'): string {
 	const binDir = join(dir, name);
 	mkdirSync(binDir, { recursive: true });
 	const path = join(binDir, 'cloudflared');
 	const onInt = drainMs === 'ignore' ? '() => {}' : `() => setTimeout(() => process.exit(0), ${drainMs})`;
+	const url = `https://fake-${name}.trycloudflare.com`;
 	writeFileSync(
 		path,
-		`#!/usr/bin/env bun\nprocess.on('SIGINT', ${onInt});\nconsole.error('INF |  https://fake-${name}.trycloudflare.com  |');\nsetInterval(() => {}, 1000);\n`
+		[
+			'#!/usr/bin/env bun',
+			`process.on('SIGINT', ${onInt});`,
+			`console.error('INF |  ${url}  |');`,
+			"const logIndex = process.argv.indexOf('--logfile');",
+			`if (logIndex > 0) require('fs').appendFileSync(process.argv[logIndex + 1], JSON.stringify({ level: 'info', message: '|  ${url}  |' }) + '\\n');`,
+			'setInterval(() => {}, 1000);',
+			''
+		].join('\n')
 	);
 	chmodSync(path, 0o755);
 	return path;
@@ -36,7 +48,7 @@ function fakeCloudflared(name: string, drainMs: number | 'ignore'): string {
 /** Resolves once the (fake) tunnel reported its URL — it is up and handling signals. */
 const ready = (tunnel: CloudflaredTunnel) => new Promise<void>((resolve) => tunnel.once('url', () => resolve()));
 
-const exited = (tunnel: CloudflaredTunnel) => tunnel.process.exitCode !== null || tunnel.process.signalCode !== null;
+const exited = (tunnel: CloudflaredTunnel) => tunnel.process!.exitCode !== null || tunnel.process!.signalCode !== null;
 
 describe.skipIf(!POSIX)('CloudflaredTunnel.stop', () => {
 	it('resolves only once the process has exited', async () => {
@@ -53,7 +65,7 @@ describe.skipIf(!POSIX)('CloudflaredTunnel.stop', () => {
 		await ready(tunnel);
 		await tunnel.stop(200);
 		expect(exited(tunnel)).toBe(true);
-		expect(tunnel.process.signalCode).toBe('SIGKILL');
+		expect(tunnel.process!.signalCode).toBe('SIGKILL');
 	});
 
 	it('returns the same stop to every caller, and resolves at once after exit', async () => {
@@ -73,10 +85,10 @@ describe.skipIf(!POSIX)('TunnelKit quick tunnels', () => {
 		mkdirSync(installDir, { recursive: true });
 		writeFileSync(join(installDir, 'cloudflared'), await Bun.file(fakeCloudflared('kit', 300)).text());
 		chmodSync(join(installDir, 'cloudflared'), 0o755);
-		const tk = new TunnelKit({ dataDir: join(dir, 'kit-data'), installDir, store: false, quickTimeoutMs: 5000 });
+		const tk = new TunnelKit({ dataDir: join(dir, 'kit-data'), installDir, store: false, quickTimeoutMs: 5000, health: false });
 
 		await tk.quick.start({ service: 4321 });
-		const pids = () => new TextDecoder().decode(Bun.spawnSync(['pgrep', '-f', `${installDir}/cloudflared tunnel --url`]).stdout).trim().split('\n').filter(Boolean);
+		const pids = () => new TextDecoder().decode(Bun.spawnSync(['pgrep', '-f', `${installDir}/cloudflared tunnel .*--url`]).stdout).trim().split('\n').filter(Boolean);
 		expect(pids()).toHaveLength(1);
 
 		const stopping = tk.stopAll();

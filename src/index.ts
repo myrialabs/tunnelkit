@@ -16,6 +16,8 @@ export type { TunnelStoreOptions } from './store.js';
 export { CloudflaredTunnel, CloudflaredMissingError } from './cloudflared-tunnel.js';
 export type {
 	CloudflaredTunnelEvents,
+	CloudflaredRunOptions,
+	AdoptHandle,
 	ConnectionInfo,
 	LoginHandle,
 	LoginCallbacks,
@@ -41,6 +43,18 @@ export {
 	defaultInstallDir
 } from './binary.js';
 export type { InstallBinaryOptions, BinaryStatus } from './binary.js';
+
+// Tunnel health.
+export { classifyResponse, nextHealth, probePublicUrl, readEdgeConnections, readQuickHostname } from './health.js';
+export type {
+	TunnelHealth,
+	TunnelHealthState,
+	HealthOptions,
+	HealthProbeOptions,
+	ProbeContext,
+	ProbeOutcome
+} from './health.js';
+export type { RunRecord } from './run-state.js';
 
 // Utilities and shared types.
 export { which } from './which.js';

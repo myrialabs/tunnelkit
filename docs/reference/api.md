@@ -42,6 +42,8 @@ itself.
 | `connectTimeoutMs` | `number` | `60000` | Timeout waiting for remote/local connection. |
 | `isTunnelKnown` | `(tunnelId: string) => boolean` | store-aware (checks `getLocals()`) | Guards named tunnels you track from orphan cleanup during `create`. |
 | `store` | `boolean \| TunnelStore` | `true` | Persist started tunnels. `true`/omit = auto-save under `dataDir`; `false` = noop (reads empty, writes skipped); a `TunnelStore` = bring your own instance. |
+| `persistent` | `boolean` | `false` | Run tunnels detached and record them under `<dataDir>/run/`, so they outlive this process and the next one can [`adoptAll()`](#status--lifecycle) them. |
+| `health` | `false \| HealthOptions` | enabled | Health checks for running tunnels — see [Health](#health). `false` turns them off. |
 
 ### Binary — `tk.bin`
 
@@ -125,7 +127,15 @@ tk.list(): ActiveTunnel[]                              // every running tunnel, 
 tk.stop(id: string): Promise<void>                     // stop a single tunnel by id; resolves once cloudflared exited
 tk.stopAll(): Promise<void>                            // stop every managed tunnel; resolves once all exited
 tk.restoreAll(): Promise<{ remotes: number; locals: number }>  // start all saved tunnels
+tk.detachAll(): void                                   // let go of every tunnel without stopping it (persistent mode)
+tk.adoptAll(): Promise<ActiveTunnel[]>                 // take over tunnels a previous process left running
 ```
+
+With `persistent: true`, a planned restart is `tk.detachAll()` before exiting and `tk.adoptAll()`
+on the next start: the tunnels keep running in between, so a quick tunnel keeps its URL. A process
+that crashed leaves its tunnels running too, and `adoptAll()` picks them up the same way. A record
+whose cloudflared has exited is dropped; so is one whose pid is alive but whose metrics server does
+not answer — that pid may belong to another program now, so it is never signalled.
 
 To list named tunnels on your Cloudflare account (not just the running ones), use
 [`tk.local.list()`](#local-tunnel--tklocal).
@@ -137,9 +147,67 @@ To list named tunnels on your Cloudflare account (not just the running ones), us
 | `status-changed` | `(tunnels: ActiveTunnel[])` | A tunnel starts or stops, or its `connections` changes |
 | `ingress-update` | `({ id: string; ingress: IngressInfo[] })` | A remote tunnel's ingress syncs from Cloudflare |
 | `connection` | `({ id: string; info: ConnectionInfo; status: 'up' \| 'down' })` | An edge connection comes up or goes down |
+| `health` | `({ id: string; health: TunnelHealth; previous: TunnelHealth })` | After every health check |
+| `recovered` | `({ id: string; previousUrl: string; publicUrl: string })` | An unreachable quick tunnel was replaced — it has a new URL |
 
-Each `ActiveTunnel` carries live `connections`; `status-changed` fires on every change. Use the
-`connection` event for per-edge detail (ip / location) as it happens.
+Each `ActiveTunnel` carries its `health` and live `connections`; `status-changed` fires whenever
+either changes state. Use the `connection` event for per-edge detail (ip / location) as it happens.
+
+### Health
+
+cloudflared's output cannot tell you whether a tunnel works. Through a network outage it logs
+"retrying" without ever reporting the connection it lost; Cloudflare can withdraw a quick tunnel's
+hostname while cloudflared stays connected; and the service behind a tunnel can stop while the
+tunnel is fine. So every tunnel is checked from two independent places:
+
+- **The edge** — cloudflared's metrics server (`/ready`) reports how many connections it holds to
+  Cloudflare.
+- **The public URL** — a request through Cloudflare to the tunnel's own hostname: `530` means
+  the tunnel is not connected, a Cloudflare `502`/`503`/`504` means the local service is down, a
+  DNS or network failure means the hostname is gone, anything else is the service answering.
+
+| `TunnelHealthState` | Meaning |
+| --- | --- |
+| `starting` | Started, first connection still on its way (up to 60 s). |
+| `online` | Connected and answering on its public URL. |
+| `reconnecting` | No connection to Cloudflare; cloudflared is retrying (usually the network). |
+| `origin-down` | Connected, but the local service behind it does not answer. |
+| `unreachable` | Connected, but the public URL does not reach this tunnel. |
+
+A failing public URL is only believed on the second check in a row, so a single dropped request
+does not flip a healthy tunnel; a lost edge is reported at once.
+
+```ts
+interface HealthOptions {
+  intervalMs?: number;          // between checks while online (default 30000)
+  retryIntervalMs?: number;     // between checks otherwise (default 10000)
+  timeoutMs?: number;           // per request (default 10000)
+  probe?: false | {             // false = edge only
+    path?: string;              // requested on the public URL (default '/')
+    verify?: (response: Response, ctx: { id: string; publicUrl: string }) => boolean | Promise<boolean>;
+  };
+  quickRecoverAfterMs?: number; // replace a quick tunnel unreachable this long (default 0 = never)
+}
+
+interface TunnelHealth {
+  state: TunnelHealthState;
+  since: string;                 // ISO — when this state began
+  checkedAt?: string;            // ISO — last check
+  edgeConnections: number | null;  // from the metrics server; null when it did not answer
+  detail?: string;               // why, when not online
+}
+```
+
+`verify` confirms the answer came from your own service — serve a per-process secret at `path`
+and compare it. Without it, any non-error answer counts.
+
+With `quickRecoverAfterMs`, an `unreachable` quick tunnel is replaced by a new cloudflared for the
+same service under the same id, and `recovered` reports the new URL. The old one keeps running
+until the new one is up. Recoveries that do not help back off — each waits twice as long as the
+last, up to 30 minutes — so a service that answers wrongly does not get a new URL every check.
+
+The pure pieces are exported for your own checks: `classifyResponse`, `nextHealth`,
+`probePublicUrl`, `readEdgeConnections`, `readQuickHostname`.
 
 ---
 
@@ -180,16 +248,34 @@ Low-level typed `EventEmitter` around a `cloudflared` process. Most callers shou
 ### Factories
 
 ```ts
-CloudflaredTunnel.quick(url?: string, binaryPath?: string): CloudflaredTunnel
-CloudflaredTunnel.withToken(token: string, binaryPath?: string): CloudflaredTunnel
-CloudflaredTunnel.withConfig(configPath: string, binaryPath?: string): CloudflaredTunnel
+CloudflaredTunnel.quick(url?: string, binaryPath?: string, options?: CloudflaredRunOptions): CloudflaredTunnel
+CloudflaredTunnel.withToken(token: string, binaryPath?: string, options?: CloudflaredRunOptions): CloudflaredTunnel
+CloudflaredTunnel.withConfig(configPath: string, binaryPath?: string, options?: CloudflaredRunOptions): CloudflaredTunnel
+CloudflaredTunnel.adopt(handle: { pid: number; logFile: string; metricsAddress?: string }): CloudflaredTunnel
 ```
+
+`CloudflaredRunOptions`:
+
+| Option | Description |
+| --- | --- |
+| `logFile` | cloudflared also writes JSON log lines here, and the tunnel reads its state from the file instead of the pipes. Truncated at start. |
+| `metricsAddress` | `host:port` for cloudflared's metrics server (`--metrics`). |
+| `detached` | Own process group, no pipes: it outlives this process. Requires `logFile`. |
+
+`adopt()` reattaches to a cloudflared started earlier with a log file and replays the log, so URL,
+ingress and connections come back; `exit` fires when the pid goes away. Attach listeners in the
+same tick — the replay starts right after.
 
 ### Instance
 
 ```ts
-tunnel.process            // the underlying ChildProcess
+tunnel.process            // the ChildProcess it started; null for an adopted one
+tunnel.pid                // the cloudflared pid
+tunnel.metricsAddress     // when requested
+tunnel.logFile            // when cloudflared writes one
+tunnel.liveConnections    // connections the log shows as up
 tunnel.stop(graceMs?): Promise<void>  // SIGINT; resolves once the process exited, SIGKILL after graceMs (default 5000)
+tunnel.release(): void    // stop following it without stopping it (detached), so another process can adopt it
 tunnel.addHandler(fn)     // register a custom output parser
 ```
 
@@ -217,7 +303,7 @@ accepts `overwriteDns`.
 | `config` | `({ config, version })` — config update pushed from Cloudflare (remote tunnels) |
 | `error` | `(error: Error)` |
 | `exit` | `(code, signal)` |
-| `stdout` / `stderr` | `(data: string)` |
+| `stdout` / `stderr` | `(data: string)` — raw pipe output (not emitted for a detached or adopted tunnel) |
 
 ### CloudflaredMissingError
 
@@ -257,7 +343,9 @@ Types: `Logger`, `TunnelType`, `IngressInfo`, `ActiveTunnel`, `ProgressStage`, `
 `RemoteTunnelConfig`, `LocalTunnelConfig`, `CloudflaredTunnelEvents`, `ConnectionInfo`, `LoginHandle`,
 `LoginCallbacks`, `LoginOptions`, `CreateTunnelOptions`, `CreateTunnelResult`,
 `DeleteTunnelOptions`, `DeleteTunnelResult`, `RouteDnsOptions`, `RouteDnsResult`,
-`ListTunnelsOptions`, `TunnelListEntry`, `InstallBinaryOptions`, `BinaryStatus`.
+`ListTunnelsOptions`, `TunnelListEntry`, `InstallBinaryOptions`, `BinaryStatus`,
+`CloudflaredRunOptions`, `AdoptHandle`, `TunnelHealth`, `TunnelHealthState`, `HealthOptions`,
+`HealthProbeOptions`, `ProbeContext`, `ProbeOutcome`, `RunRecord`.
 
 ### ActiveTunnel
 
@@ -272,5 +360,6 @@ Types: `Logger`, `TunnelType`, `IngressInfo`, `ActiveTunnel`, `ProgressStage`, `
   name?: string;            // name for remote/local tunnels
   ingress?: IngressInfo[];
   connections: ConnectionInfo[];  // live HA edge connections; empty while coming up, non-empty once serving
+  health?: TunnelHealth;    // whether it is actually reachable; absent with health: false
 }
 ```

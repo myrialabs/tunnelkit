@@ -1,4 +1,5 @@
 import type { ConnectionInfo } from './cloudflared-tunnel.js';
+import type { TunnelHealth } from './health.js';
 
 /** The three kinds of Cloudflare Tunnel tunnelkit can run. */
 export type TunnelType = 'quick' | 'remote' | 'local';
@@ -48,6 +49,12 @@ export interface ActiveTunnel {
 	 * serving traffic. Use `.length` for a quick "is it up / how healthy" check.
 	 */
 	connections: ConnectionInfo[];
+	/**
+	 * Whether the tunnel is actually reachable — see `TunnelHealth`. Prefer this
+	 * over `connections` to decide what to show: a tunnel can hold connections
+	 * while its public URL does not reach it. Absent when health checks are off.
+	 */
+	health?: TunnelHealth;
 }
 
 /** Progress stages emitted during a tunnel start, for UI feedback. */

@@ -899,6 +899,8 @@ export function renderDashboard(opts: {
 		type: string;
 		publicUrl: string;
 		connections: number;
+		/** Health state when checks run; preferred over `connections` to decide the dot. */
+		health?: string;
 		routes: { hostname: string; service: string }[];
 		startedAt?: string;
 	}[];
@@ -933,10 +935,11 @@ export function renderDashboard(opts: {
 	opts.tunnels.forEach((t, i) => {
 		const item = items[i];
 		const selected = i === opts.cursor;
-		const healthy = t.connections > 0;
+		const healthy = t.health !== undefined ? t.health === 'online' : t.connections > 0;
 		const stoppingHighlight = opts.stopping && selected;
-		const isConnecting =
-			!healthy && t.startedAt !== undefined && now - new Date(t.startedAt).getTime() < CONNECTING_WINDOW_MS;
+		const isConnecting = t.health !== undefined
+			? t.health === 'starting'
+			: !healthy && t.startedAt !== undefined && now - new Date(t.startedAt).getTime() < CONNECTING_WINDOW_MS;
 
 		body.push(
 			UI_PAD +
@@ -1049,6 +1052,7 @@ export function runSession(tk: TunnelKit, hooks: SessionHooks): void {
 				type: t.type,
 				publicUrl: t.publicUrl,
 				connections: t.connections.length,
+				health: t.health?.state,
 				routes: (t.ingress ?? [])
 					.filter((r): r is IngressInfo & { hostname: string } => !!r.hostname)
 					.map((r) => ({ hostname: r.hostname, service: r.service })),

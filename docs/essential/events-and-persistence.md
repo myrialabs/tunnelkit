@@ -7,13 +7,17 @@ re-deriving its own tunnel state.
 
 ## Events
 
-`TunnelKit` fires three events (full payload shapes in the
+`TunnelKit` fires these events (full payload shapes in the
 [API reference](../reference/api.md#events)):
 
 - **`status-changed`** — fires whenever a tunnel starts, stops, or its
-  connection count changes. Carries the full `tk.list()` snapshot, so
-  listening to this alone is enough to build a live "what's running and how
-  healthy" view.
+  connections or health state change. Carries the full `tk.list()` snapshot,
+  so listening to this alone is enough to build a live "what's running and
+  is it reachable" view.
+- **`health`** — fires after every health check of a tunnel, with its new and
+  previous `TunnelHealth` (see [Health](#health) below).
+- **`recovered`** — fires when an unreachable quick tunnel was replaced and
+  now has a new URL.
 - **`connection`** — fires as a single edge connection to Cloudflare comes up
   or goes down, with per-edge detail (ip, datacenter). Use this when
   `status-changed`'s aggregate view isn't granular enough.
@@ -30,10 +34,32 @@ tk.on('connection', ({ id, info, status }) => {
 });
 ```
 
-Each `ActiveTunnel` in a `status-changed` payload carries its own live
-`connections`, so you rarely need to correlate the two events — `connection`
+Each `ActiveTunnel` in a `status-changed` payload carries its own `health`
+and live `connections`, so you rarely need to correlate events — `connection`
 exists for the cases where you specifically want per-edge detail as it
 happens (e.g. a debug log), not as the primary way to track "is it up."
+
+## Health
+
+A running cloudflared is not proof of a working tunnel. Through a network
+outage it logs "retrying" and never reports the connection it lost; a quick
+tunnel's hostname can be withdrawn while cloudflared stays connected; the
+service behind a tunnel can stop while the tunnel itself is fine. So every
+tunnel is checked from outside its log: cloudflared's metrics server says
+whether it is connected to Cloudflare, and a request to its public URL says
+whether that URL actually reaches it. The result is `t.health.state`:
+`starting`, `online`, `reconnecting`, `origin-down` or `unreachable`.
+
+```ts
+tk.on('health', ({ id, health, previous }) => {
+	if (health.state !== previous.state) console.log(`[${id}] ${health.state}`, health.detail ?? '');
+});
+```
+
+Give `health.probe.verify` a way to recognise your own service, and set
+`health.quickRecoverAfterMs` to have an unreachable quick tunnel replaced with
+a new URL (`recovered` event). See the
+[API reference](../reference/api.md#health) for every option.
 
 The low-level `CloudflaredTunnel` (used internally by every mode) emits its
 own, lower-level events — `url`, `connected`, `disconnected`, `config`,
@@ -72,3 +98,20 @@ full method table.
   of state tunnelkit manages for you.
 - [API reference](../reference/api.md) — exhaustive event payloads and
   `TunnelStore` methods.
+
+## Restarts without dropping tunnels
+
+The store restarts tunnels after your process starts again; with
+`persistent: true` they never stop in the first place. Tunnels then run
+detached and are recorded under `<dataDir>/run/`:
+
+```ts
+const tk = new TunnelKit({ persistent: true });
+await tk.adoptAll(); // on start: take over what the previous run left running
+tk.detachAll();      // before a planned restart: leave them running
+await tk.stopAll();  // on a real shutdown: stop them
+```
+
+A quick tunnel adopted this way keeps its URL, which a restarted one cannot.
+A process that crashed leaves its tunnels running as well, and `adoptAll()`
+picks them up the same way.

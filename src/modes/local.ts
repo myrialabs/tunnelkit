@@ -17,8 +17,9 @@ import {
 	type LoginCallbacks,
 	type TunnelListEntry
 } from '../cloudflared-tunnel.js';
+import type { RunRecord } from '../run-state.js';
 import type { ActiveTunnel, IngressInfo, LocalTunnelConfig, ProgressCallback } from '../types.js';
-import { waitForStart, ConnectionTracker, type ManagerContext } from './context.js';
+import { waitForStart, runOptionsFor, wireTunnel, type ManagerContext, type TunnelWiring } from './context.js';
 
 interface LocalTunnelHandle {
 	tunnel: CloudflaredTunnel;
@@ -26,7 +27,7 @@ interface LocalTunnelHandle {
 	id: string;
 	name: string;
 	ingress: IngressInfo[];
-	connections: ConnectionTracker;
+	wiring: TunnelWiring;
 }
 
 function isTunnelNameConflict(error: unknown): boolean {
@@ -293,22 +294,9 @@ export class LocalMode {
 		onProgress?.('starting-tunnel', { name: config.name });
 		const startTime = Date.now();
 
-		const tunnel = CloudflaredTunnel.withConfig(configPath, binaryPath);
-		const connections = new ConnectionTracker();
-		tunnel.on('connected', (info) => {
-			connections.apply(info, 'up');
-			this.ctx.emitConnection(config.id, info, 'up');
-		});
-		tunnel.on('disconnected', (info) => {
-			connections.apply(info, 'down');
-			this.ctx.emitConnection(config.id, info, 'down');
-		});
-		tunnel.on('error', (error) => this.ctx.log.error(`[local:${config.name}] error:`, error));
-		tunnel.on('exit', (code) => {
-			this.ctx.log.log(`[local:${config.name}] exit code ${code}`);
-			if (this.tunnels.get(config.id)?.tunnel === tunnel) this.tunnels.delete(config.id);
-			this.ctx.emitStatus();
-		});
+		const tunnel = CloudflaredTunnel.withConfig(configPath, binaryPath, await runOptionsFor(this.ctx, config.id));
+		const ingress = config.ingress.map((r) => ({ hostname: r.hostname, service: r.service }));
+		const handle = this.handleFor(tunnel, config.id, config.name, ingress, new Date());
 
 		onProgress?.('generating-url');
 
@@ -322,14 +310,9 @@ export class LocalMode {
 
 		timings.tunnelStart = Date.now() - startTime;
 
-		this.tunnels.set(config.id, {
-			tunnel,
-			id: config.id,
-			name: config.name,
-			startedAt: new Date(),
-			ingress: config.ingress.map((r) => ({ hostname: r.hostname, service: r.service })),
-			connections
-		});
+		this.tunnels.set(config.id, handle);
+		this.record(handle);
+		handle.wiring.startHealth();
 		this.ctx.store.upsertLocal({
 			id: config.id,
 			name: config.name,
@@ -349,6 +332,7 @@ export class LocalMode {
 		const handle = this.tunnels.get(id);
 		if (!handle) return this.stops.wait(id);
 
+		handle.wiring.monitor?.stop();
 		let stopped: Promise<void> = Promise.resolve();
 		try {
 			stopped = handle.tunnel.stop();
@@ -356,6 +340,7 @@ export class LocalMode {
 			this.ctx.log.warn(`Failed to stop local tunnel ${handle.name}:`, err);
 		}
 		this.tunnels.delete(id);
+		this.ctx.runState.remove(id);
 		this.ctx.emitStatus();
 		await this.stops.track(id, stopped);
 		this.ctx.log.log(`Local tunnel stopped: ${handle.name}`);
@@ -365,19 +350,25 @@ export class LocalMode {
 		return this.tunnels.has(id);
 	}
 
+	/** Log files of the tunnels this mode is running. */
+	logFiles(): string[] {
+		return [...this.tunnels.values()].flatMap((t) => (t.tunnel.logFile ? [t.tunnel.logFile] : []));
+	}
+
 	/** Snapshot of this mode's tunnels for the manager's aggregate `list()`. */
 	snapshot(): ActiveTunnel[] {
 		const tunnels: ActiveTunnel[] = [];
 		for (const handle of this.tunnels.values()) {
-			const firstHostname = handle.ingress.find((r) => r.hostname)?.hostname;
+			const health = handle.wiring.monitor?.current;
 			tunnels.push({
 				id: handle.id,
 				type: 'local',
-				publicUrl: firstHostname ? `https://${firstHostname}` : '',
+				publicUrl: firstHostnameUrl(handle.ingress),
 				startedAt: handle.startedAt.toISOString(),
 				name: handle.name,
 				ingress: handle.ingress,
-				connections: handle.connections.list()
+				connections: handle.wiring.connections.list(),
+				...(health ? { health } : {})
 			});
 		}
 		return tunnels;
@@ -387,4 +378,64 @@ export class LocalMode {
 	async stopAll(): Promise<void> {
 		await Promise.all([...this.tunnels.keys()].map((id) => this.stop(id)));
 	}
+
+	/** Stop managing every local tunnel, leaving the processes running (used by `TunnelKit.detachAll`). */
+	detachAll(): void {
+		for (const handle of this.tunnels.values()) {
+			handle.wiring.monitor?.stop();
+			handle.tunnel.release();
+		}
+		this.tunnels.clear();
+	}
+
+	/** Take over a local tunnel a previous process left running. */
+	async adopt(record: RunRecord): Promise<boolean> {
+		if (this.tunnels.has(record.id)) return false;
+		const tunnel = CloudflaredTunnel.adopt({ pid: record.pid, logFile: record.logFile, metricsAddress: record.metricsAddress });
+		const handle = this.handleFor(tunnel, record.id, record.name ?? record.id, record.ingress ?? [], new Date(record.startedAt));
+		this.tunnels.set(record.id, handle);
+		await new Promise((resolve) => setTimeout(resolve, 50)); // let the log replay land
+		handle.wiring.startHealth();
+		this.ctx.log.log(`Local tunnel adopted: ${handle.name}`);
+		return true;
+	}
+
+	private handleFor(tunnel: CloudflaredTunnel, id: string, name: string, ingress: IngressInfo[], startedAt: Date): LocalTunnelHandle {
+		const handle: LocalTunnelHandle = {
+			tunnel,
+			id,
+			name,
+			startedAt,
+			ingress,
+			wiring: wireTunnel(this.ctx, {
+				id,
+				label: `local:${name}`,
+				tunnel,
+				publicUrl: () => firstHostnameUrl(handle.ingress),
+				isCurrent: () => this.tunnels.get(id)?.tunnel === tunnel,
+				onExit: () => this.tunnels.delete(id)
+			})
+		};
+		return handle;
+	}
+
+	private record(handle: LocalTunnelHandle): void {
+		const { tunnel } = handle;
+		if (!this.ctx.persistent || !tunnel.pid || !tunnel.logFile || !tunnel.metricsAddress) return;
+		this.ctx.runState.save({
+			id: handle.id,
+			type: 'local',
+			pid: tunnel.pid,
+			logFile: tunnel.logFile,
+			metricsAddress: tunnel.metricsAddress,
+			startedAt: handle.startedAt.toISOString(),
+			name: handle.name,
+			ingress: handle.ingress
+		});
+	}
+}
+
+function firstHostnameUrl(ingress: IngressInfo[]): string {
+	const hostname = ingress.find((r) => r.hostname)?.hostname;
+	return hostname ? `https://${hostname}` : '';
 }
