@@ -185,6 +185,7 @@ interface HealthOptions {
   probe?: false | {             // false = edge only
     path?: string;              // requested on the public URL (default '/')
     verify?: (response: Response, ctx: { id: string; publicUrl: string }) => boolean | Promise<boolean>;
+    publicDns?: boolean;        // retry via public DNS when this machine can't resolve it (default true)
   };
   quickRecoverAfterMs?: number; // replace a quick tunnel unreachable this long (default 0 = never)
 }
@@ -201,13 +202,19 @@ interface TunnelHealth {
 `verify` confirms the answer came from your own service — serve a per-process secret at `path`
 and compare it. Without it, any non-error answer counts.
 
+When this machine cannot reach the public URL, the probe asks public DNS (DNS-over-HTTPS:
+Cloudflare, then Google) where the hostname lives and requests it there, with TLS still checked
+against the hostname. A local resolver that cached "no such name" — easy for a quick tunnel probed
+the moment it starts — then no longer makes a working tunnel look `unreachable` (and get replaced).
+A hostname public DNS does not know is `unreachable` for certain. `publicDns: false` turns this off.
+
 With `quickRecoverAfterMs`, an `unreachable` quick tunnel is replaced by a new cloudflared for the
 same service under the same id, and `recovered` reports the new URL. The old one keeps running
 until the new one is up. Recoveries that do not help back off — each waits twice as long as the
 last, up to 30 minutes — so a service that answers wrongly does not get a new URL every check.
 
 The pure pieces are exported for your own checks: `classifyResponse`, `nextHealth`,
-`probePublicUrl`, `readEdgeConnections`, `readQuickHostname`.
+`probePublicUrl`, `readEdgeConnections`, `readQuickHostname`, `resolvePublicly`.
 
 ---
 

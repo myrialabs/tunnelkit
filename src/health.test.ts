@@ -7,6 +7,7 @@ import {
 	readEdgeConnections,
 	readQuickHostname,
 	resolveHealthOptions,
+	resolvePublicly,
 	FAILURES_BEFORE_DEGRADED,
 	STARTING_GRACE_MS,
 	type TunnelHealth
@@ -148,5 +149,30 @@ describe('probePublicUrl', () => {
 
 	it('reports a host that cannot be reached as unreachable', async () => {
 		expect((await probePublicUrl('http://127.0.0.1:1', {}, context, 1000)).kind).toBe('unreachable');
+	});
+});
+
+describe('resolvePublicly', () => {
+	const answer = (body: unknown, status = 200) => async () => new Response(JSON.stringify(body), { status });
+
+	it('returns the addresses public DNS has', async () => {
+		const result = await resolvePublicly('a.trycloudflare.com', 1000, answer({ Status: 0, Answer: [{ type: 5, data: 'x.' }, { type: 1, data: '104.16.230.132' }] }) as typeof fetch);
+		expect(result).toEqual({ addresses: ['104.16.230.132'] });
+	});
+
+	it('reports a name that does not exist', async () => {
+		expect(await resolvePublicly('gone.trycloudflare.com', 1000, answer({ Status: 3 }) as typeof fetch)).toBe('missing');
+	});
+
+	it('asks the next resolver when one fails, and gives up with null', async () => {
+		let calls = 0;
+		const flaky = (async () => {
+			calls++;
+			if (calls === 1) throw new Error('offline');
+			return new Response(JSON.stringify({ Status: 0, Answer: [{ type: 1, data: '1.2.3.4' }] }));
+		}) as unknown as typeof fetch;
+		expect(await resolvePublicly('a.example.com', 1000, flaky)).toEqual({ addresses: ['1.2.3.4'] });
+		const down = (async () => { throw new Error('offline'); }) as unknown as typeof fetch;
+		expect(await resolvePublicly('a.example.com', 1000, down)).toBeNull();
 	});
 });

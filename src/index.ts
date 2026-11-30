@@ -45,14 +45,15 @@ export {
 export type { InstallBinaryOptions, BinaryStatus } from './binary.js';
 
 // Tunnel health.
-export { classifyResponse, nextHealth, probePublicUrl, readEdgeConnections, readQuickHostname } from './health.js';
+export { classifyResponse, nextHealth, probePublicUrl, readEdgeConnections, readQuickHostname, resolvePublicly } from './health.js';
 export type {
 	TunnelHealth,
 	TunnelHealthState,
 	HealthOptions,
 	HealthProbeOptions,
 	ProbeContext,
-	ProbeOutcome
+	ProbeOutcome,
+	PublicDnsAnswer
 } from './health.js';
 export type { RunRecord } from './run-state.js';
 

@@ -23,6 +23,9 @@
  * owning mode, which also decides what to do about it (see quick recovery).
  */
 
+import { request as httpRequest, type IncomingMessage } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+
 /** What a tunnel's health check concluded. */
 export type TunnelHealthState =
 	/** Started, not checked yet. */
@@ -59,6 +62,14 @@ export interface ProbeContext {
 export interface HealthProbeOptions {
 	/** Path requested on the public URL. Default: `/`. */
 	path?: string;
+	/**
+	 * When this machine cannot resolve or reach the public URL, ask public DNS
+	 * (DNS-over-HTTPS) where it lives and request it there. A resolver that
+	 * cached "no such name" from before the tunnel existed — common for a quick
+	 * tunnel probed the moment it starts — would otherwise make a working tunnel
+	 * look unreachable, and get it replaced. Default: `true`.
+	 */
+	publicDns?: boolean;
 	/**
 	 * Confirm a response came from your own service — for example by serving a
 	 * per-process secret at `path` and comparing it. Return `false` and the
@@ -128,6 +139,73 @@ export function classifyResponse(status: number, server: string | null): ProbeOu
 	return { kind: 'ok' };
 }
 
+/** DNS-over-HTTPS endpoints, asked in order. Both answer the JSON form. */
+const DOH_ENDPOINTS = ['https://cloudflare-dns.com/dns-query', 'https://dns.google/resolve'];
+
+/** What public DNS says about a hostname: its IPv4 addresses, `missing` (NXDOMAIN), or `null` when no resolver answered. */
+export type PublicDnsAnswer = { addresses: string[] } | 'missing' | null;
+
+/**
+ * Resolve `hostname` through public DNS, bypassing this machine's resolver.
+ * Never throws.
+ */
+export async function resolvePublicly(hostname: string, timeoutMs: number, fetchImpl: typeof fetch = fetch): Promise<PublicDnsAnswer> {
+	for (const endpoint of DOH_ENDPOINTS) {
+		try {
+			const response = await fetchImpl(`${endpoint}?name=${encodeURIComponent(hostname)}&type=A`, {
+				headers: { accept: 'application/dns-json' },
+				signal: AbortSignal.timeout(timeoutMs)
+			});
+			if (!response.ok) continue;
+			const body = (await response.json()) as { Status?: number; Answer?: { type: number; data: string }[] };
+			if (body.Status === 3) return 'missing';
+			if (body.Status !== 0) continue;
+			const addresses = (body.Answer ?? []).filter((answer) => answer.type === 1).map((answer) => answer.data);
+			return addresses.length > 0 ? { addresses } : 'missing';
+		} catch {
+			// Next resolver.
+		}
+	}
+	return null;
+}
+
+/** GET `url` from `address` directly — TLS still verified against the URL's own hostname. */
+async function requestAt(url: URL, address: string, timeoutMs: number): Promise<Response> {
+	const request = url.protocol === 'https:' ? httpsRequest : httpRequest;
+	return new Promise((resolve, reject) => {
+		const req = request({
+			host: address,
+			port: url.port || undefined,
+			path: `${url.pathname}${url.search}`,
+			method: 'GET',
+			servername: url.hostname,
+			headers: { host: url.host, 'cache-control': 'no-cache' },
+			timeout: timeoutMs
+		}, (res: IncomingMessage) => {
+			const chunks: Buffer[] = [];
+			res.on('data', (chunk: Buffer) => chunks.push(chunk));
+			res.on('end', () => {
+				const headers = new Headers();
+				for (const [name, value] of Object.entries(res.headers)) {
+					if (value !== undefined) headers.set(name, Array.isArray(value) ? value.join(', ') : String(value));
+				}
+				const status = res.statusCode ?? 0;
+				// Response forbids a body on these statuses.
+				const body = [101, 204, 205, 304].includes(status) ? null : Buffer.concat(chunks);
+				resolve(new Response(body, { status, headers }));
+			});
+			res.on('error', reject);
+		});
+		req.on('timeout', () => req.destroy(new Error('timed out')));
+		req.on('error', reject);
+		req.end();
+	});
+}
+
+function isIpAddress(hostname: string): boolean {
+	return /^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) || hostname.includes(':');
+}
+
 /** Request the public URL and classify the result. Never throws. */
 export async function probePublicUrl(
 	publicUrl: string,
@@ -136,9 +214,9 @@ export async function probePublicUrl(
 	timeoutMs: number
 ): Promise<ProbeOutcome> {
 	let response: Response;
+	const url = new URL(options.path ?? '/', publicUrl);
 	try {
-		const url = new URL(options.path ?? '/', publicUrl).toString();
-		response = await fetch(url, {
+		response = await fetch(url.toString(), {
 			method: 'GET',
 			redirect: 'manual',
 			headers: { 'cache-control': 'no-cache' },
@@ -146,7 +224,17 @@ export async function probePublicUrl(
 		});
 	} catch (error) {
 		const reason = error instanceof Error ? error.message : String(error);
-		return { kind: 'unreachable', detail: `The public URL could not be reached (${reason})` };
+		const unreachable: ProbeOutcome = { kind: 'unreachable', detail: `The public URL could not be reached (${reason})` };
+		// This machine's resolver may be the only thing that cannot find it.
+		if (options.publicDns === false || isIpAddress(url.hostname)) return unreachable;
+		const answer = await resolvePublicly(url.hostname, timeoutMs);
+		if (answer === 'missing') return { kind: 'unreachable', detail: `${url.hostname} no longer exists in public DNS` };
+		if (!answer) return unreachable;
+		try {
+			response = await requestAt(url, answer.addresses[0], timeoutMs);
+		} catch {
+			return unreachable;
+		}
 	}
 	const outcome = classifyResponse(response.status, response.headers.get('server'));
 	if (outcome.kind !== 'ok') {
